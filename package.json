@@ -1,0 +1,16 @@
+{
+  "name": "paap-protocol",
+  "private": true,
+  "version": "0.1.0",
+  "description": "PAAP: anonymous authorization protocol (spec + reference implementations + demo)",
+  "license": "MIT",
+  "workspaces": [
+    "packages/*"
+  ],
+  "scripts": {
+    "demo": "node examples/paapv2-separated-demo/run.js",
+    "demo:v2": "node examples/paapv2-v2-demo/run.js",
+    "demo:monolith": "node examples/paapv2-demo/server.js",
+    "conformance": "node protocol/paapv2/conformance/run.js"
+  }
+}

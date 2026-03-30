@@ -1,0 +1,197 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>PAAP v2 Separated Demo</title>
+    <style>
+      body { font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif; margin: 0; background: #0b1220; color: #e8eefc; }
+      .wrap { max-width: 980px; margin: 0 auto; padding: 32px 16px 64px; }
+      .card { background: #121a2b; border: 1px solid #22304e; border-radius: 14px; padding: 18px; margin-top: 14px; }
+      h1 { margin: 0 0 6px; font-size: 26px; }
+      p { margin: 8px 0; color: #b9c7e6; line-height: 1.45; }
+      label { display:block; font-size: 12px; color: #b9c7e6; margin: 10px 0 6px; }
+      input, textarea { width: 100%; padding: 10px 12px; border-radius: 10px; border: 1px solid #2a3a5c; background: #0d1526; color: #e8eefc; }
+      textarea { min-height: 140px; font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; }
+      .row { display:grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+      button { padding: 10px 12px; border-radius: 10px; border: 1px solid #2a3a5c; background: #1b2a4a; color: #e8eefc; cursor: pointer; }
+      button.primary { background: #2e6bff; border-color: #2e6bff; }
+      button:disabled { opacity: .6; cursor: not-allowed; }
+      .actions { display:flex; gap: 10px; flex-wrap: wrap; margin-top: 12px; }
+      .ok { color: #6ee7b7; }
+      .warn { color: #fbbf24; }
+      .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; }
+      .small { font-size: 12px; }
+    </style>
+  </head>
+  <body>
+    <div class="wrap">
+      <h1>PAAP v2 Demo (Issuer + Service separated)</h1>
+      <p>
+        This demo runs two servers: an <span class="mono">Issuer</span> (blind issuance) and a <span class="mono">Service</span> (redeem + spend list).
+        The Service verifies redemption using only the Issuer <span class="mono">public key</span>.
+      </p>
+
+      <div class="card">
+        <p class="warn small">
+          Demo note: issuance codes are printed in the Issuer console. In production, distribute one issuance code per eligible user out-of-band.
+        </p>
+
+        <div class="row">
+          <div>
+            <label>Issuer Base URL</label>
+            <input id="issuerBase" value="http://127.0.0.1:4041" />
+          </div>
+          <div>
+            <label>Survey ID (contextId)</label>
+            <input id="surveyId" value="demo-survey" />
+          </div>
+        </div>
+
+        <div class="row">
+          <div>
+            <label>Issuance Code</label>
+            <input id="issuanceCode" placeholder="Paste a code printed by the Issuer server" />
+          </div>
+          <div>
+            <label>Service Endpoint (current origin)</label>
+            <input id="serviceBase" value="" placeholder="(auto)" />
+          </div>
+        </div>
+
+        <div class="actions">
+          <button id="btnRun" class="primary">One-click: Issue + Redeem</button>
+          <button id="btnIssuer">Fetch Issuer Info</button>
+          <button id="btnRefresh">Refresh Service Issuer Cache</button>
+        </div>
+      </div>
+
+      <div class="card">
+        <label>Output</label>
+        <textarea id="out" readonly></textarea>
+        <p id="status" class="small"></p>
+      </div>
+    </div>
+
+    <script type="module">
+      import {
+        generateCommitmentHex,
+        computeCredentialMessageBytesV1,
+        rsabssaBlind,
+        rsabssaFinalize
+      } from '/sdk/paapv2-browser.js';
+
+      const out = document.getElementById('out');
+      const status = document.getElementById('status');
+      const issuanceCodeEl = document.getElementById('issuanceCode');
+      const issuerBaseEl = document.getElementById('issuerBase');
+      const surveyIdEl = document.getElementById('surveyId');
+      const serviceBaseEl = document.getElementById('serviceBase');
+
+      const log = (obj) => {
+        out.value = typeof obj === 'string' ? obj : JSON.stringify(obj, null, 2);
+      };
+      const setStatus = (txt, ok=true) => {
+        status.textContent = txt;
+        status.className = ok ? 'small ok' : 'small warn';
+      };
+
+      function getServiceBase() {
+        return serviceBaseEl.value.trim() || window.location.origin;
+      }
+
+      let issuer = null;
+      async function fetchIssuer() {
+        const base = issuerBaseEl.value.trim().replace(/\/+$/, '');
+        const r = await fetch(`${base}/issuer`);
+        issuer = await r.json();
+        if (!r.ok) throw new Error(issuer.error || 'issuer error');
+        log({ issuer });
+        setStatus('Issuer loaded.');
+      }
+
+      async function refreshServiceIssuerCache() {
+        const base = getServiceBase();
+        const r = await fetch(`${base}/refresh-issuer`, { method: 'POST' });
+        const body = await r.json();
+        if (!r.ok) throw new Error(body.error || 'refresh error');
+        log(body);
+        setStatus('Service issuer cache refreshed.');
+      }
+
+      async function oneClick() {
+        setStatus('Running…');
+        if (!issuer) await fetchIssuer();
+
+        const issuanceCode = issuanceCodeEl.value.trim();
+        if (!issuanceCode) {
+          setStatus('Missing issuance code.', false);
+          return;
+        }
+        const contextId = surveyIdEl.value.trim() || 'demo-survey';
+        const issuerBase = issuerBaseEl.value.trim().replace(/\/+$/, '');
+
+        const commitmentHex = generateCommitmentHex();
+        if (!issuer.issuerId || !issuer.suiteId || !issuer.keyId || !issuer.publicJwk) throw new Error('Issuer metadata missing');
+
+        const messageBytes = computeCredentialMessageBytesV1({
+          suiteId: issuer.suiteId,
+          issuerId: issuer.issuerId,
+          keyId: issuer.keyId,
+          contextId,
+          commitmentHex
+        });
+
+        const { blindedMessageHex, state } = await rsabssaBlind({ messageBytes, publicJwk: issuer.publicJwk });
+
+        const issueResp = await fetch(`${issuerBase}/issue`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ issuanceCode, blinded: blindedMessageHex })
+        });
+        const issued = await issueResp.json();
+        if (!issueResp.ok) throw new Error(issued.error || 'issue error');
+
+        const { signatureHex } = await rsabssaFinalize({ blindSignatureHex: issued.evaluated, state, publicJwk: issuer.publicJwk });
+
+        const redeemResp = await fetch(`${getServiceBase()}/redeem`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            contextId,
+            credential: { keyId: issued.keyId, commitment: commitmentHex, signature: signatureHex }
+          })
+        });
+        const redeemed = await redeemResp.json();
+        if (!redeemResp.ok) throw new Error(redeemed.error || 'redeem error');
+
+        log({
+          issuerId: issuer.issuerId,
+          suiteId: issuer.suiteId,
+          keyId: issued.keyId,
+          contextId,
+          commitmentHex,
+          blindedMessageHex,
+          signatureHex,
+          redeemed
+        });
+        setStatus('Success: submission token issued.');
+      }
+
+      (async () => {
+        serviceBaseEl.value = window.location.origin;
+        try {
+          const r = await fetch(`${window.location.origin}/config`);
+          const body = await r.json();
+          if (body?.issuerBaseUrl) issuerBaseEl.value = body.issuerBaseUrl;
+        } catch {
+          // ignore
+        }
+      })();
+
+      document.getElementById('btnIssuer').onclick = () => fetchIssuer().catch(e => setStatus(e.message, false));
+      document.getElementById('btnRun').onclick = () => oneClick().catch(e => setStatus(e.message, false));
+      document.getElementById('btnRefresh').onclick = () => refreshServiceIssuerCache().catch(e => setStatus(e.message, false));
+    </script>
+  </body>
+</html>

@@ -1,0 +1,277 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>PAAP v2 Demo (v2 mode)</title>
+    <style>
+      body { font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif; margin: 0; background: #0b1220; color: #e8eefc; }
+      .wrap { max-width: 980px; margin: 0 auto; padding: 32px 16px 64px; }
+      .card { background: #121a2b; border: 1px solid #22304e; border-radius: 14px; padding: 18px; margin-top: 14px; }
+      h1 { margin: 0 0 6px; font-size: 26px; }
+      p { margin: 8px 0; color: #b9c7e6; line-height: 1.45; }
+      label { display:block; font-size: 12px; color: #b9c7e6; margin: 10px 0 6px; }
+      input, textarea, select { width: 100%; padding: 10px 12px; border-radius: 10px; border: 1px solid #2a3a5c; background: #0d1526; color: #e8eefc; }
+      textarea { min-height: 160px; font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; }
+      .row { display:grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+      button { padding: 10px 12px; border-radius: 10px; border: 1px solid #2a3a5c; background: #1b2a4a; color: #e8eefc; cursor: pointer; }
+      button.primary { background: #2e6bff; border-color: #2e6bff; }
+      .actions { display:flex; gap: 10px; flex-wrap: wrap; margin-top: 12px; }
+      .ok { color: #6ee7b7; }
+      .warn { color: #fbbf24; }
+      .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; }
+      .small { font-size: 12px; }
+    </style>
+  </head>
+  <body>
+    <div class="wrap">
+      <h1>PAAP v2 Demo (v2 mode: async + relay + PoW + results privacy)</h1>
+      <p>
+        This demo uses <span class="mono">/redeem_async</span> and a proof-of-work challenge to reduce abuse, and supports optional relay forwarding to reduce timing correlation.
+      </p>
+
+      <div class="card">
+        <p class="warn small">
+          Demo note: issuance codes are printed in the Issuer console.
+        </p>
+
+        <div class="row">
+          <div>
+            <label>Issuer Base URL</label>
+            <input id="issuerBase" value="http://127.0.0.1:4041" />
+          </div>
+          <div>
+            <label>Relay URL (optional)</label>
+            <input id="relayBase" value="http://127.0.0.1:4042" />
+          </div>
+        </div>
+
+        <div class="row">
+          <div>
+            <label>Context ID (survey id)</label>
+            <input id="contextId" value="demo-survey" />
+          </div>
+          <div>
+            <label>Issuance Code</label>
+            <input id="issuanceCode" placeholder="Paste a code printed by the Issuer server" />
+          </div>
+        </div>
+
+        <div class="row">
+          <div>
+            <label>Redeem path</label>
+            <select id="redeemPath">
+              <option value="direct">Direct to Service</option>
+              <option value="relay">Via Relay</option>
+            </select>
+          </div>
+          <div>
+            <label>Results privacy (k threshold)</label>
+            <input id="k" value="10" />
+          </div>
+        </div>
+
+        <div class="row">
+          <div>
+            <label>Issuance bundle size (v2)</label>
+            <input id="bundleSize" value="3" />
+          </div>
+          <div>
+            <label>Note</label>
+            <input value="Bundle = multiple one-time tokens from one issuance code" readonly />
+          </div>
+        </div>
+
+        <div class="actions">
+          <button id="btnRun" class="primary">One-click: Issue + Async Redeem</button>
+          <button id="btnResults">Fetch /results</button>
+          <button id="btnRoot">Transparency Root</button>
+        </div>
+      </div>
+
+      <div class="card">
+        <label>Output</label>
+        <textarea id="out" readonly></textarea>
+        <p id="status" class="small"></p>
+      </div>
+    </div>
+
+    <script type="module">
+      import {
+        generateCommitmentHex,
+        computeCredentialMessageBytesV1,
+        rsabssaBlind,
+        rsabssaFinalize
+      } from '/sdk/paapv2-browser.js';
+
+      const out = document.getElementById('out');
+      const status = document.getElementById('status');
+      const issuanceCodeEl = document.getElementById('issuanceCode');
+      const issuerBaseEl = document.getElementById('issuerBase');
+      const relayBaseEl = document.getElementById('relayBase');
+      const contextIdEl = document.getElementById('contextId');
+      const redeemPathEl = document.getElementById('redeemPath');
+
+      const log = (obj) => { out.value = typeof obj === 'string' ? obj : JSON.stringify(obj, null, 2); };
+      const setStatus = (txt, ok=true) => { status.textContent = txt; status.className = ok ? 'small ok' : 'small warn'; };
+
+      let issuer = null;
+      async function fetchIssuer() {
+        const base = issuerBaseEl.value.trim().replace(/\/+$/, '');
+        const r = await fetch(`${base}/issuer`);
+        issuer = await r.json();
+        if (!r.ok) throw new Error(issuer.error || 'issuer error');
+        return issuer;
+      }
+
+      async function fetchPowChallenge() {
+        const r = await fetch('/challenge');
+        const body = await r.json();
+        if (!r.ok) throw new Error(body.error || 'challenge error');
+        return body;
+      }
+
+      function sha256HexUtf8(s) {
+        const enc = new TextEncoder().encode(s);
+        return crypto.subtle.digest('SHA-256', enc).then((d) => Array.from(new Uint8Array(d)).map((b) => b.toString(16).padStart(2,'0')).join(''));
+      }
+
+      async function solvePow({ challengeId, difficulty }) {
+        let nonce = 0;
+        while (true) {
+          const h = await sha256HexUtf8(`paapv2|pow|${challengeId}|${nonce}`);
+          // count leading zero bits
+          let bits = 0;
+          for (let i = 0; i < h.length; i += 2) {
+            const b = parseInt(h.slice(i, i + 2), 16);
+            if (b === 0) { bits += 8; continue; }
+            for (let j = 7; j >= 0; j--) {
+              if ((b >> j) & 1) return { nonce, hash: h, leadingZeroBits: bits };
+              bits++;
+            }
+          }
+          if (bits >= difficulty) return { nonce, hash: h, leadingZeroBits: bits };
+          nonce++;
+        }
+      }
+
+      async function oneClick() {
+        setStatus('Running…');
+        if (!issuer) await fetchIssuer();
+
+        const issuanceCode = issuanceCodeEl.value.trim();
+        if (!issuanceCode) return setStatus('Missing issuance code.', false);
+
+        const contextId = contextIdEl.value.trim() || 'demo-survey';
+        const issuerBase = issuerBaseEl.value.trim().replace(/\/+$/, '');
+        const bundleSize = Math.max(1, Math.min(20, Number(document.getElementById('bundleSize').value || 1)));
+
+        const bundle = [];
+        const blindedList = [];
+        for (let i = 0; i < bundleSize; i += 1) {
+          const commitmentHex = generateCommitmentHex();
+          const messageBytes = computeCredentialMessageBytesV1({
+            suiteId: issuer.suiteId,
+            issuerId: issuer.issuerId,
+            keyId: issuer.keyId,
+            contextId,
+            commitmentHex
+          });
+          const { blindedMessageHex, state } = await rsabssaBlind({ messageBytes, publicJwk: issuer.publicJwk });
+          bundle.push({ commitmentHex, blindedMessageHex, state });
+          blindedList.push(blindedMessageHex);
+        }
+
+        const issueResp = await fetch(`${issuerBase}/issue_bundle`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ issuanceCode, blindedList })
+        });
+        const issued = await issueResp.json();
+        if (!issueResp.ok) throw new Error(issued.error || 'issue error');
+
+        const evaluatedList = issued.evaluatedList || [];
+        if (evaluatedList.length !== bundle.length) throw new Error('Issuer returned unexpected bundle length');
+
+        const finalized = [];
+        for (let i = 0; i < bundle.length; i += 1) {
+          const { signatureHex } = await rsabssaFinalize({ blindSignatureHex: evaluatedList[i], state: bundle[i].state, publicJwk: issuer.publicJwk });
+          finalized.push({ commitmentHex: bundle[i].commitmentHex, signatureHex, keyId: issued.keyId });
+        }
+
+        const challenge = await fetchPowChallenge();
+        setStatus(`Solving PoW (difficulty=${challenge.difficulty})…`);
+        const sol = await solvePow(challenge);
+
+        const first = finalized[0];
+        const payload = {
+          issuerId: issuer.issuerId,
+          issuerBaseUrl: issuerBase,
+          contextId,
+          credential: { keyId: first.keyId, commitment: first.commitmentHex, signature: first.signatureHex },
+          pow: { challengeId: challenge.challengeId, nonce: sol.nonce }
+        };
+
+        const mode = redeemPathEl.value;
+        if (mode === 'relay') {
+          const relayBase = relayBaseEl.value.trim().replace(/\/+$/, '');
+          const rr = await fetch(`${relayBase}/redeem_async`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) });
+          const rb = await rr.json();
+          if (!rr.ok) throw new Error(rb.error || 'relay error');
+          log({ issuer, issuedBundle: issued, finalized, redeemed: first, pow: { ...challenge, solution: sol }, relayAccepted: rb });
+          setStatus('Queued via relay. Polling relay status…');
+          await pollReceipt(rb.receiptId, { baseUrl: relayBase });
+        } else {
+          const rr = await fetch('/redeem_async', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) });
+          const rb = await rr.json();
+          if (!rr.ok) throw new Error(rb.error || 'redeem_async error');
+          log({ issuer, issuedBundle: issued, finalized, redeemed: first, pow: { ...challenge, solution: sol }, queued: rb });
+          setStatus('Queued. Polling status…');
+          await pollReceipt(rb.receiptId, { baseUrl: '' });
+        }
+      }
+
+      async function pollReceipt(receiptId, { baseUrl }) {
+        for (let i = 0; i < 40; i++) {
+          const prefix = baseUrl ? baseUrl.replace(/\/+$/, '') : '';
+          const r = await fetch(`${prefix}/redeem_status?receiptId=${encodeURIComponent(receiptId)}`);
+          const body = await r.json();
+          if (body?.submissionToken) {
+            log(body);
+            setStatus('Ready: submission token issued.');
+            return;
+          }
+          await new Promise((resolve) => setTimeout(resolve, 250));
+        }
+        setStatus('Timed out polling receipt.', false);
+      }
+
+      async function fetchResults() {
+        const k = document.getElementById('k').value.trim() || '10';
+        const r = await fetch(`/results?k=${encodeURIComponent(k)}`);
+        const body = await r.json();
+        log(body);
+        setStatus('Fetched results.');
+      }
+
+      async function fetchRoot() {
+        const r = await fetch('/transparency/root');
+        const body = await r.json();
+        log(body);
+        setStatus('Fetched transparency root.');
+      }
+
+      document.getElementById('btnRun').onclick = () => oneClick().catch(e => setStatus(e.message, false));
+      document.getElementById('btnResults').onclick = () => fetchResults().catch(e => setStatus(e.message, false));
+      document.getElementById('btnRoot').onclick = () => fetchRoot().catch(e => setStatus(e.message, false));
+
+      (async () => {
+        try {
+          const r = await fetch('/config');
+          const body = await r.json();
+          if (body?.issuerBaseUrl) issuerBaseEl.value = body.issuerBaseUrl;
+        } catch {}
+      })();
+    </script>
+  </body>
+</html>

@@ -1,0 +1,25 @@
+{
+  "suiteId": "PAAPv2-PP-0x0002-RSABSSA-SHA384-PSS-2048",
+  "issuerId": "test-issuer",
+  "keyId": "test-rsabssa-v1",
+  "contextId": "example-context",
+  "cases": [
+    {
+      "name": "wrong_signature",
+      "commitmentHex": "b62f0ee97e69e08ad0930e8a99e6c10dd47114ae9d81f5689cf302a7b5e99513",
+      "signatureHex": "00"
+    },
+    {
+      "name": "wrong_commitment_length",
+      "commitmentHex": "abcd",
+      "signatureHex": "00"
+    },
+    {
+      "name": "wrong_context",
+      "contextId": "different-context",
+      "commitmentHex": "b62f0ee97e69e08ad0930e8a99e6c10dd47114ae9d81f5689cf302a7b5e99513",
+      "signatureHex": "80a8d660a08c149cb61b939caf0c0c59f42720ca250436d108ad0043cd110b7abd4146df50fdbbbd076b364dd2adabf3943203a0161099047ed45818391aed1da60db1b0b45ed812a520d7b88d0846f50407cc7aa32328e77e461e97b2c859566904c544e8a50f2a777068e8416fd0f733f017eb1eaa60ec0ed76728713c10c13aad8fe241b523e2cfdc09c24ce8729ce1b2ca6ff41a746e08b27401e42e266069274ec896f7aefddc14438715c7cd2ff51f2d3ea5a8e521bf6089735e1c2dcaf679b425bddc58e63e90e1a01b363c9319c379d397eafbab353e3632946cdd75d2a9817b4ea08a6f97ea177906523ac3bef879bf4132e19e5daffc49dfeea42f"
+    }
+  ]
+}
+

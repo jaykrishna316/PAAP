@@ -1,0 +1,10 @@
+{
+  "name": "paapv2-express",
+  "version": "0.1.0",
+  "private": true,
+  "main": "src/index.js",
+  "license": "MIT",
+  "peerDependencies": {
+    "express": "^4.18.0"
+  }
+}
