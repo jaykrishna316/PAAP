@@ -154,6 +154,23 @@ const server = http.createServer(async (req, res) => {
       return json(res, r.status, r.body);
     }
 
+    if (req.method === 'GET' && url.pathname === '/batch') {
+      const batchId = url.searchParams.get('batchId');
+      const r = await getJson(`${SERVICE_BASE_URL}/batch?batchId=${encodeURIComponent(batchId || '')}`);
+      return json(res, r.status, r.body);
+    }
+
+    if (req.method === 'GET' && url.pathname === '/batch_proof') {
+      const batchId = url.searchParams.get('batchId');
+      const receiptId = url.searchParams.get('receiptId');
+      const entry = receiptId ? receipts.get(receiptId) : null;
+      if (!entry || entry.status !== 'forwarded') return json(res, 404, { error: 'Unknown receiptId' });
+      const r = await getJson(
+        `${SERVICE_BASE_URL}/batch_proof?batchId=${encodeURIComponent(batchId || '')}&receiptId=${encodeURIComponent(entry.serviceReceiptId)}`
+      );
+      return json(res, r.status, r.body);
+    }
+
     return json(res, 404, { error: 'Not found' });
   } catch (e) {
     return json(res, 500, { error: 'Internal server error' });

@@ -12,7 +12,7 @@ const ISSUER_BASE_URL = process.env.PAAPV2_ISSUER_BASE_URL || 'http://127.0.0.1:
 const ISSUER_REGISTRY_PATH = path.join(__dirname, 'issuers.json');
 
 const spentNullifiers = new Set(); // `${issuerId}:${keyId}:${contextId}:${nullifier}`
-const receipts = new Map(); // receiptId -> { status, readyAt, result? }
+const receipts = new Map(); // receiptId -> { status, batchId?, result? }
 const challenges = new Map(); // challengeId -> { difficulty, expiresAt, used }
 let submissionCount = 0;
 
@@ -20,6 +20,105 @@ const LOG_PATH = path.join(__dirname, 'transparency-log.jsonl');
 
 let cachedIssuerInfo = null;
 let issuerRegistry = null;
+
+// -----------------------------
+// v2 batching (Path A)
+// -----------------------------
+
+const BATCH_WINDOW_MS = Number(process.env.PAAPV2_BATCH_WINDOW_MS || 5000);
+const BATCH_MIN_SIZE = Number(process.env.PAAPV2_BATCH_MIN_SIZE || 5);
+const BATCH_MAX_WAIT_MS = Number(process.env.PAAPV2_BATCH_MAX_WAIT_MS || 20000);
+
+let currentBatch = null; // { batchId, startAt, deadlineAt, items: [{ receiptId, requestHashHex, run() }], timer }
+const batches = new Map(); // batchId -> { startAt, endAt, size, rootHex, receiptIndex: Map, leafHashes }
+
+function sha256hexBytes(buf) {
+  return crypto.createHash('sha256').update(buf).digest('hex');
+}
+
+function batchLeafHashHex({ receiptId, requestHashHex }) {
+  return sha256hexBytes(Buffer.from(`paapv2|batchleaf|${receiptId}|${requestHashHex}`, 'utf8'));
+}
+
+function ensureBatch() {
+  if (currentBatch) return currentBatch;
+  const now = Date.now();
+  const batchId = crypto.randomUUID();
+  currentBatch = {
+    batchId,
+    startAt: now,
+    deadlineAt: now + Math.max(BATCH_WINDOW_MS, 250),
+    hardDeadlineAt: now + Math.max(BATCH_MAX_WAIT_MS, BATCH_WINDOW_MS),
+    items: [],
+    timer: null
+  };
+  currentBatch.timer = setTimeout(() => closeBatch(batchId), BATCH_WINDOW_MS);
+  return currentBatch;
+}
+
+function scheduleCloseSoon() {
+  if (!currentBatch) return;
+  if (currentBatch.timer) clearTimeout(currentBatch.timer);
+  currentBatch.timer = setTimeout(() => closeBatch(currentBatch.batchId), 50);
+}
+
+function closeBatch(batchId) {
+  if (!currentBatch || currentBatch.batchId !== batchId) return;
+  const batch = currentBatch;
+  currentBatch = null;
+
+  const endAt = Date.now();
+  const items = batch.items.slice();
+  if (batch.timer) clearTimeout(batch.timer);
+
+  // Shuffle deterministically based on a seed we publish (demo-grade).
+  const seedHex = sha256hexBytes(Buffer.from(`paapv2|batchseed|${batch.batchId}|${batch.startAt}|${endAt}|${items.length}`, 'utf8'));
+  const seed = Buffer.from(seedHex, 'hex');
+  for (let i = items.length - 1; i > 0; i -= 1) {
+    const j = seed[i % seed.length] % (i + 1);
+    [items[i], items[j]] = [items[j], items[i]];
+  }
+
+  // Build a Merkle-style commitment using the transparency helper.
+  const leafHashes = items.map((it) => Buffer.from(batchLeafHashHex(it), 'hex'));
+  const rootHex = transparency.merkleRoot(leafHashes).toString('hex');
+
+  const receiptIndex = new Map();
+  items.forEach((it, idx) => receiptIndex.set(it.receiptId, idx));
+
+  batches.set(batch.batchId, {
+    startAt: batch.startAt,
+    endAt,
+    size: items.length,
+    seedHex,
+    rootHex,
+    receiptIndex,
+    leafHashes
+  });
+
+  transparency.appendJsonl(LOG_PATH, {
+    type: 'redeem_batch',
+    at: new Date(endAt).toISOString(),
+    batchId: batch.batchId,
+    windowMs: BATCH_WINDOW_MS,
+    minSize: BATCH_MIN_SIZE,
+    startAt: new Date(batch.startAt).toISOString(),
+    endAt: new Date(endAt).toISOString(),
+    size: items.length,
+    seedHex,
+    rootHex
+  });
+
+  // Process all items after commitment is recorded.
+  items.forEach((it) => {
+    try {
+      const result = it.run();
+      receipts.set(it.receiptId, { status: 'ready', batchId: batch.batchId, result });
+    } catch {
+      receipts.set(it.receiptId, { status: 'error', batchId: batch.batchId, error: 'Internal error' });
+    }
+  });
+}
 
 function json(res, code, obj) {
   const body = Buffer.from(JSON.stringify(obj));
@@ -191,18 +290,9 @@ function processRedeemNow({ issuerInfo, contextId, credential }) {
 }
 
 function scheduleReceipt(receiptId, fn, { minDelayMs = 750, maxDelayMs = 3500 } = {}) {
+  // v2 batches replace per-receipt delay. Keep this helper unused for now.
   const span = Math.max(0, maxDelayMs - minDelayMs);
-  const delay = minDelayMs + Math.floor(Math.random() * (span + 1));
-  receipts.set(receiptId, { status: 'queued', readyAt: Date.now() + delay });
-  setTimeout(() => {
-    try {
-      const result = fn();
-      receipts.set(receiptId, { status: 'ready', result });
-    } catch (e) {
-      receipts.set(receiptId, { status: 'error', error: 'Internal error' });
-    }
-  }, delay);
-  return delay;
+  return minDelayMs + Math.floor(Math.random() * (span + 1));
 }
 
 (async () => {
@@ -258,6 +348,7 @@ const server = http.createServer(async (req, res) => {
       const contextId = body.contextId || body.surveyId || 'demo-survey';
       const credential = body.credential || {};
       const pow = body.pow || {};
+      const requestHashHex = sha256hexBytes(Buffer.from(JSON.stringify({ issuerId, contextId, credential }), 'utf8'));
 
       const issuerInfo = await resolveIssuerInfo({ issuerId, issuerBaseUrl });
       if (!issuerInfo?.suiteId || !issuerInfo?.publicJwk || !issuerInfo?.keyId || !issuerInfo?.issuerId) {
@@ -268,14 +359,27 @@ const server = http.createServer(async (req, res) => {
       if (!powOk.ok) return json(res, 429, { error: 'PoW required', reason: powOk.reason });
 
       const receiptId = crypto.randomUUID();
-      const delay = scheduleReceipt(receiptId, () => {
-        const result = processRedeemNow({ issuerInfo, contextId, credential });
-        if (!result.ok) return result;
-        submissionCount += 1;
-        return { ok: true, ...result };
+      const batch = ensureBatch();
+      receipts.set(receiptId, { status: 'queued', batchId: batch.batchId });
+
+      batch.items.push({
+        receiptId,
+        requestHashHex,
+        run: () => {
+          const result = processRedeemNow({ issuerInfo, contextId, credential });
+          if (!result.ok) return result;
+          submissionCount += 1;
+          return { ok: true, ...result, batchId: batch.batchId };
+        }
       });
 
-      return json(res, 202, { receiptId, queuedDelayMs: delay });
+      // Close early if the batch reaches its minimum size, otherwise keep windowing.
+      if (batch.items.length >= BATCH_MIN_SIZE) scheduleCloseSoon();
+
+      // Hard deadline guard: if we haven't closed within max wait, close now.
+      if (Date.now() >= batch.hardDeadlineAt) scheduleCloseSoon();
+
+      return json(res, 202, { receiptId, batchId: batch.batchId, windowMs: BATCH_WINDOW_MS });
     }
 
     if (req.method === 'GET' && url.pathname === '/redeem_status') {
@@ -284,7 +388,7 @@ const server = http.createServer(async (req, res) => {
       if (!entry) return json(res, 404, { error: 'Unknown receiptId' });
       if (entry.status === 'ready') return json(res, 200, entry.result);
       if (entry.status === 'error') return json(res, 500, { error: entry.error });
-      return json(res, 200, { status: entry.status, readyAt: entry.readyAt });
+      return json(res, 200, { status: entry.status, batchId: entry.batchId });
     }
 
     // Results privacy demo: release only if k met, optionally with noise
@@ -319,6 +423,26 @@ const server = http.createServer(async (req, res) => {
       const state = transparency.buildLogState(entries);
       const proof = transparency.inclusionProof(state.leafHashes, idx);
       return json(res, 200, { index: idx, leaf: entries[idx], leafHashHex, rootHex: state.rootHex, proof });
+    }
+
+    // Batch commitment endpoints (Path A)
+    if (req.method === 'GET' && url.pathname === '/batch') {
+      const batchId = url.searchParams.get('batchId');
+      const b = batchId ? batches.get(batchId) : null;
+      if (!b) return json(res, 404, { error: 'Unknown batchId' });
+      return json(res, 200, { batchId, startAt: new Date(b.startAt).toISOString(), endAt: new Date(b.endAt).toISOString(), size: b.size, seedHex: b.seedHex, rootHex: b.rootHex });
+    }
+
+    if (req.method === 'GET' && url.pathname === '/batch_proof') {
+      const batchId = url.searchParams.get('batchId');
+      const receiptId = url.searchParams.get('receiptId');
+      const b = batchId ? batches.get(batchId) : null;
+      if (!b) return json(res, 404, { error: 'Unknown batchId' });
+      const idx = b.receiptIndex.get(receiptId);
+      if (idx == null) return json(res, 404, { error: 'Unknown receiptId for batch' });
+      const proof = transparency.inclusionProof(b.leafHashes, idx);
+      const leafHashHex = b.leafHashes[idx].toString('hex');
+      return json(res, 200, { batchId, index: idx, leafHashHex, rootHex: b.rootHex, proof });
     }
 
     return json(res, 404, { error: 'Not found' });

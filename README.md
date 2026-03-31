@@ -34,6 +34,14 @@ Demo flow:
 node examples/paapv2-v2-demo/run.js
 ```
 
+Step-by-step:
+- Open `http://127.0.0.1:4040`
+- Paste an issuance code (printed by the Issuer)
+- Choose **Direct** or **Via Relay**
+- Click **One-click: Issue + Async Redeem**
+- Use **Batch Proof (last)** to fetch a Merkle inclusion proof showing your receipt was part of a processed batch
+- Use **Fetch /results** to see thresholded/noised output and **Transparency Root** to see the log root
+
 ## Protocol docs
 
 - Plain-English guide: `README_NONTECHNICAL.md`

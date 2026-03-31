@@ -86,6 +86,7 @@
           <button id="btnRun" class="primary">One-click: Issue + Async Redeem</button>
           <button id="btnResults">Fetch /results</button>
           <button id="btnRoot">Transparency Root</button>
+          <button id="btnProof">Batch Proof (last)</button>
         </div>
       </div>
 
@@ -220,6 +221,7 @@
           if (!rr.ok) throw new Error(rb.error || 'relay error');
           log({ issuer, issuedBundle: issued, finalized, redeemed: first, pow: { ...challenge, solution: sol }, relayAccepted: rb });
           setStatus('Queued via relay. Polling relay status…');
+          window.__last = { mode: 'relay', relayBase, receiptId: rb.receiptId };
           await pollReceipt(rb.receiptId, { baseUrl: relayBase });
         } else {
           const rr = await fetch('/redeem_async', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) });
@@ -227,6 +229,7 @@
           if (!rr.ok) throw new Error(rb.error || 'redeem_async error');
           log({ issuer, issuedBundle: issued, finalized, redeemed: first, pow: { ...challenge, solution: sol }, queued: rb });
           setStatus('Queued. Polling status…');
+          window.__last = { mode: 'direct', receiptId: rb.receiptId };
           await pollReceipt(rb.receiptId, { baseUrl: '' });
         }
       }
@@ -261,9 +264,32 @@
         setStatus('Fetched transparency root.');
       }
 
+      async function fetchBatchProofLast() {
+        const last = window.__last;
+        if (!last?.receiptId) throw new Error('No prior receiptId. Run the demo once first.');
+
+        let statusRes;
+        if (last.mode === 'relay') {
+          statusRes = await fetch(`${last.relayBase}/redeem_status?receiptId=${encodeURIComponent(last.receiptId)}`);
+        } else {
+          statusRes = await fetch(`/redeem_status?receiptId=${encodeURIComponent(last.receiptId)}`);
+        }
+        const statusBody = await statusRes.json();
+        const batchId = statusBody?.batchId || statusBody?.batchId;
+        if (!batchId) throw new Error('No batchId yet. Try again after it is queued.');
+
+        const base = last.mode === 'relay' ? last.relayBase : '';
+        const proofRes = await fetch(`${base}/batch_proof?batchId=${encodeURIComponent(batchId)}&receiptId=${encodeURIComponent(last.receiptId)}`);
+        const proofBody = await proofRes.json();
+        if (!proofRes.ok) throw new Error(proofBody.error || 'proof error');
+        log({ status: statusBody, proof: proofBody });
+        setStatus('Fetched batch inclusion proof.');
+      }
+
       document.getElementById('btnRun').onclick = () => oneClick().catch(e => setStatus(e.message, false));
       document.getElementById('btnResults').onclick = () => fetchResults().catch(e => setStatus(e.message, false));
       document.getElementById('btnRoot').onclick = () => fetchRoot().catch(e => setStatus(e.message, false));
+      document.getElementById('btnProof').onclick = () => fetchBatchProofLast().catch(e => setStatus(e.message, false));
 
       (async () => {
         try {

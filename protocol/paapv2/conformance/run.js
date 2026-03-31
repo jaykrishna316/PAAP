@@ -2,6 +2,7 @@
 /* eslint-disable no-console */
 
 const fs = require('fs');
+const crypto = require('crypto');
 const path = require('path');
 
 function readJson(p) {
@@ -297,6 +298,15 @@ function runV2ModuleSanity() {
   const leafHashHex = t.hashLeaf(entries[idx]).toString('hex');
   const ok = t.verifyInclusion({ leafHashHex, proof, rootHex, index: idx });
   if (!ok) throw new Error('transparency: inclusion proof failed');
+
+  // Batch leaf hashing style sanity (matches demo service-v2 leaf format).
+  const receiptId = '00000000-0000-0000-0000-000000000000';
+  const requestHashHex = '11'.repeat(32);
+  const leaf = crypto.createHash('sha256').update(`paapv2|batchleaf|${receiptId}|${requestHashHex}`, 'utf8').digest('hex');
+  const root = t.merkleRoot([Buffer.from(leaf, 'hex')]).toString('hex');
+  const proof2 = t.inclusionProof([Buffer.from(leaf, 'hex')], 0);
+  const ok2 = t.verifyInclusion({ leafHashHex: leaf, proof: proof2, rootHex: root, index: 0 });
+  if (!ok2) throw new Error('v2 batch leaf: inclusion proof failed');
 
   console.log('ok - v2 module sanity');
 }
